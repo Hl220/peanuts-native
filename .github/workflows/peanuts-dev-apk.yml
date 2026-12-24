@@ -1,0 +1,121 @@
+# Test APK from dev. Installs beside the release app (dev.nxnative.android.peanutsdev).
+# Build kits are not packed: the app downloads the published (main release) ones.
+name: dev-apk
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      kits_version:
+        description: Published kits version (empty = latest release)
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK: '28.2.13676358'
+  MT_REF: f409d568123d75f0b08e3079c7800c65aa4687dc
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # the large game tables live in git objects
+          ref: ${{ github.event_name == 'push' && github.sha || 'dev' }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh ninja-build
+          python -m pip install -r .github/requirements/lint.txt
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" "cmake;3.22.1" "platforms;android-36"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+          (cd crates && rustup target add aarch64-linux-android)
+
+      - name: Pick the published kits
+        env:
+          WANTED: ${{ inputs.kits_version }}
+        run: |
+          up=https://github.com/igawa6/peanuts-native
+          list=${WANTED:-$(git ls-remote --tags --refs $up 'v*' | sed 's#.*/v##; s#-[0-9]*$##' | sort -Vr)}
+          for v in $list; do
+            line=$(echo "$v" | cut -d. -f1,2)
+            if curl -sfL -o /dev/null "$up/releases/download/kits-$line/kits-$v.tsv"; then
+              echo "KITS_VERSION=$v" >> "$GITHUB_ENV"
+              echo "Kits: $v (tree is $(cat VERSION))" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "::error::no published kits for: $list"; exit 1
+
+      - name: Add the MT documents provider
+        run: |
+          git clone -q https://github.com/L-JINBIN/MTDataFilesProvider "$RUNNER_TEMP/mt"
+          git -C "$RUNNER_TEMP/mt" checkout -q "$MT_REF"
+          src="$RUNNER_TEMP/mt/library/src/main"
+          cp -r "$src/java/bin" app/src/main/java/
+          python - "$src/AndroidManifest.xml" app/src/main/AndroidManifest.xml <<'PY'
+          import sys
+          lib, app = (open(p, encoding='utf-8').read() for p in sys.argv[1:])
+          block = lib.split('<application>')[1].split('</application>')[0]
+          assert app.count('</application>') == 1
+          open(sys.argv[2], 'w', encoding='utf-8').write(app.replace('</application>', block + '</application>'))
+          PY
+          grep -q MTDataFilesProvider app/src/main/AndroidManifest.xml
+
+      - name: Cache the on-phone packer
+        id: stage
+        uses: actions/cache@v4
+        with:
+          path: ~/pnwork/stage
+          key: stage-${{ env.NDK }}-${{ hashFiles('packer/**', 'third_party/ryujinx/**', 'third_party/ooz/**', 'third_party/zstd-zbic/**', 'engine/gfx/nvn/*.h', 'engine/peanuts/pack_worker/**', 'scripts/ondevice-stage.sh') }}
+
+      - name: Build the on-phone packer
+        if: steps.stage.outputs.cache-hit != 'true'
+        run: zsh scripts/ondevice-stage.sh "$HOME/pnwork"
+
+      # Optional secret: keeps one signature, so a new APK installs over the last one
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          [ -n "$KEY" ] || { echo "::warning::no DEBUG_KEYSTORE_B64: uninstall the old test APK before installing this one"; exit 0; }
+          mkdir -p ~/.android
+          echo "$KEY" | base64 -d > ~/.android/debug.keystore
+
+      - name: Large game tables
+        run: python scripts/tables.py get
+
+      - name: Build
+        working-directory: app
+        run: |
+          sh ./gradlew --no-daemon apk \
+            -PnxApp=peanuts -PnxAppId=peanutsdev "-PnxLabel=Peanuts Dev" \
+            -PnxKits=remote -PnxVersion="$KITS_VERSION" \
+            -PnxPackStage="$HOME/pnwork/stage"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: peanuts-dev-${{ github.run_number }}
+          path: app/out/*.apk
+          if-no-files-found: error
